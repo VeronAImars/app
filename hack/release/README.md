@@ -236,6 +236,96 @@ app. The script signs, notarizes and uploads nothing.
   checks that an unreadable directory and a hard-linked executable stop the
   run before any file is signed. It needs no identity, notary profile or
   terminal. `hack/ci.sh` runs it.
+- `sign-index.sh --in <index.json> --out <dir>/k3sm_<version>_release-index.p7m
+  --identity "Developer ID Application: <name> (<TEAMID>)" --team-id <TEAMID>`
+  signs the release index. It refuses unless `--in` is a regular file,
+  `--out` does not exist, is named exactly `k3sm_<version>_release-index.p7m`
+  and sits in a directory owned by the user with mode 0700 that holds no stale
+  `.sign-index.*` temporary (it names one it finds; check and remove it), and
+  the identity ends in `(<TEAMID>)`.
+
+  **Clean tree.** It signs only from a git checkout of this repository whose
+  `hack/release` and `hack/release-index-cms` are clean: when `git status
+  --porcelain -- hack/release hack/release-index-cms` prints anything
+  (a change or an untracked file) it refuses (`dirty-tree`), and outside a
+  checkout it refuses (`not-a-checkout`). Commit or remove the change first.
+
+  **Confirmation.** It reads `--in` once, into a private work directory, and
+  from then on uses only that copy, which must be 1 to 64 KiB. It copies
+  `sign-index.swift` and `der.swift` there too and compiles the copies (the
+  tools mode 0500). Before the key is used it prints the sha256 of the copy of
+  `--in`, of `sign-index.sh`, `sign-index.swift` and `der.swift`, the
+  checkout's HEAD commit and the identity, then reads one line from
+  `/dev/tty`: only exactly `y` goes on; anything else, or no answer, is a
+  refusal (`not-confirmed`) and nothing is signed. Compare the input digest
+  with `shasum -a 256` of the document `k3sm-write-index` wrote and the HEAD
+  commit with the one you meant to release from.
+
+  `sign-index.swift sign` takes the one keychain identity whose certificate
+  common name is the `--identity` string (none or several is a refusal), then
+  requires that certificate to be within its validity period, to carry the
+  Developer ID Application marker extension `1.2.840.113635.100.6.1.13` and
+  to have the subject OU `--team-id`; a failure names the check and prints no
+  certificate data but the common name. It writes CMS SignedData with
+  `CMSEncoder`: one signer, the
+  content attached, SHA-256, and the chain with its root
+  (`kCMSCertificateChainWithRootOrFail`), so the message carries the leaf,
+  the Developer ID intermediate and the Apple root that `ReleaseIndexVerifier`
+  requires as a chain of exactly three (the verifier trusts the root from the
+  system anchor store, not from the message). The signature value is then
+  timestamped through `http://timestamp.apple.com/ts01` (RFC 3161; the
+  request carries only a SHA-256 hash, the service offers no https; 10 s
+  connect and 30 s total timeouts, one retry): the reply's status must be
+  granted and the token's message imprint must equal the hash sent before
+  `der.swift add-token` adds the token to the signer as its unsigned
+  `id-aa-timeStampToken` attribute. Before writing it checks the result: at
+  most 262144 bytes, SHA-256 the only digest algorithm, attached `id-data`
+  content, three certificates, exactly one signer with exactly one timestamp
+  token, and `security cms -D` extracting content byte-identical to `--in`.
+  The file is written to a temporary name in the `--out` directory with mode
+  0644 and then linked to the `--out` name, which never replaces an existing
+  file. Any failure, and an interrupt (INT, TERM, HUP), leaves no `--out`
+  file, temporary or work directory. The compile and `curl` steps run under
+  `env -i` with only `PATH`, `HOME`, `TMPDIR` (the work directory) and
+  `DEVELOPER_DIR` when set, and `curl -q` reads no `.curlrc`; the keychain
+  signer keeps the person's environment and login session, which it needs to
+  reach the login keychain and its prompt. Its last line says the file is
+  signed but **not yet verified**: it does not run the trust verification;
+  `release.sh` step 9 does, with `k3sm-verify-index`. It never exports, prints
+  or copies key material and never reads a password; the system asks the
+  person at the Mac to allow the key's use.
+
+  The attended run, by hand:
+
+  ```
+  hack/release/sign-index.sh --in <dir>/k3sm_<version>_release-index.json \
+    --out <dir>/k3sm_<version>_release-index.p7m \
+    --identity "Developer ID Application: <name> (<TEAMID>)" --team-id <TEAMID>
+  ```
+
+  - When the keychain asks whether to allow the key's use, answer **Allow**,
+    never **Always Allow**, so every later use asks again.
+  - The first proof of a new signer uses a throwaway document (any small JSON
+    file) and a scratch `--out` directory (`mkdir -m 700`), then checks the
+    result with `k3sm-verify-index`; delete the document, the scratch
+    directory and the result afterwards. It is never a release's index.
+- `sign-index.sh --self-test` replaces the keychain signer with a throwaway
+  `openssl cms` chain (streamed, so the definite-length rewrite is exercised)
+  and `curl` with a local `openssl ts -reply` authority (an executable, run
+  scrubbed as the real one is), holds copies of the three files in a throwaway
+  git checkout and answers the confirmation from a file in place of
+  `/dev/tty`. It checks the happy path and every refusal: the attended checks,
+  each argument check, a stale temporary, a dirty or missing checkout and each
+  answer other than `y` (all before any signer call), the printed digests
+  against the files' real hashes, that the signer gets the work-directory
+  copy and that an `--in` changed after the copy changes nothing, `curl`'s
+  `-q`, `--proto =http`, `--max-redirs 0` and `--max-filesize` and its scrubbed
+  environment, a signer failure, a failed request (retried once), a rejected
+  reply, a token over a different hash, and a SHA-1, two-signer or
+  wrong-content result. It drives `sign-index.swift check-cert` with
+  throwaway certificates: a Developer-ID-shaped leaf passes; an expired, a
+  not-yet-valid, a markerless and a wrong-OU certificate each fail naming the
+  check. It needs no keychain, network or terminal. `hack/ci.sh` runs it.
 - `make-dmg.sh <k3sm.app> <out.dmg>` builds the image from an unsigned or
   ad-hoc signed app too, for local testing.
 - `release.sh --self-test` runs every step above with fakes for `codesign`,
@@ -252,6 +342,7 @@ app. The script signs, notarizes and uploads nothing.
   keychain profile `k3sm-notary`. Scripts name the profile; they never read
   the key.
 - `release.sh` (outside `--rehearsal`, `--plan` and `--self-test`),
-  `sign-and-notarize.sh` (outside `--self-test`) and `publish.sh` refuse to
+  `sign-and-notarize.sh` and `sign-index.sh` (outside `--self-test`) and
+  `publish.sh` refuse to
   run when `CLAUDECODE` or `K3SM_AUTO` is set, or without a terminal. Do not
   work around the refusal.
